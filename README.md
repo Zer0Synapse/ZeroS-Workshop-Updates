@@ -1,15 +1,16 @@
 # ZeroS Workshop Updates 2.0 — automatic release discovery
 
 One lightweight, self-hostless Discord release notifier. The GitHub Actions workflow
-polls all repositories publicly owned by Zer0Synapse approximately every 10 minutes.
-Future public projects are picked up automatically; no workflow or secret goes into
-an individual application repository.
+requests a scan of all repositories publicly owned by Zer0Synapse every 10 minutes.
+GitHub can delay scheduled jobs. Future public projects are picked up automatically
+by the scheduled fallback, without requiring any project-level setup. Optional
+release-event triggers start a central scan sooner for configured projects.
 
 Only new, published releases (including published prereleases) are announced.
 Unpublished drafts, the control repo itself, private or unverified repositories, and
 releases predating the initial baseline are excluded. No commits or pull requests
 are posted. Discord messages use branded purple embeds with project, version,
-summary and official GitHub release link. Mentions are disabled.
+summary, release changelog and official GitHub release link. Mentions are disabled.
 
 ## One-time install
 1. Create the **public** repository `Zer0Synapse/ZeroS-Workshop-Updates`.
@@ -28,6 +29,47 @@ summary and official GitHub release link. Mentions are disabled.
    Run `preview` first; no posts or write occur. Run `test` once and verify
    the clearly labeled test appears in #releases. Run `scan` to create the
    baseline if not already initialized. The schedule then handles future releases.
+
+## Faster announcements for individual projects
+
+Spotify Overlay and Zero Equalizer have an optional release-event trigger on
+their default branch. A published GitHub Release (not just a commit or tag)
+requests a central scan. The scheduled discovery remains active as a fallback.
+GitHub runner availability determines actual notification timing.
+
+To connect a new public project to this faster path:
+
+1. Copy the tested `.github/workflows/workshop-release.yml` from
+   [Spotify Overlay](https://github.com/Zer0Synapse/Spotify-Overlay/blob/main/.github/workflows/workshop-release.yml)
+   or [Zero Equalizer](https://github.com/Zer0Synapse/Zero-Equalizer/blob/main/.github/workflows/workshop-release.yml).
+   Update the exact repository name in both the job condition and
+   `EXPECTED_REPO`, and set `EXPECTED_ID` to the new repository's numeric GitHub
+   ID. Keep the owner, public/non-fork checks, central dispatch destination and
+   event restrictions intact. For a default branch other than main, adjust the
+   manual preview guard to match it.
+2. Use a fine-grained GitHub token with **Actions: Read and write** and required
+   **Metadata: Read-only** access to **only** `ZeroS-Workshop-Updates`.
+   Save the token directly as the project's encrypted Actions repository secret
+   `WORKSHOP_DISPATCH_TOKEN`; never commit or print the value. The same restricted
+   token can be used for authorized project repositories, and needs rotation
+   before expiry.
+3. Open the project's Actions → ZeroS Workshop - Release trigger → Run workflow.
+   A manual run requests only the central `preview` mode; it must report a
+   successful central dispatch and the central run must report no post or ledger
+   change. Do not use a fake public release as a connection test.
+4. Publish the next genuine release normally. Check the project's release event
+   run, the central scan, and the ledger entry. Exactly one notification should
+   be recorded for that release ID. A manual preview verifies connectivity,
+   not the timing of a real release-to-Discord delivery.
+
+Releases published by another GitHub Actions workflow using its built-in
+`GITHUB_TOKEN` may not emit a workflow-triggering event; the scheduled fallback
+still finds them. See
+[GitHub's workflow trigger documentation](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow).
+
+Before making a previously private repository public, review its visible release
+notes. Releases published after the central ledger's global baseline can become
+eligible during the next scan, even if they existed before the visibility change.
 
 ## Safety and operations
 - A durable ledger claims release IDs before sending; subsequent runs skip
