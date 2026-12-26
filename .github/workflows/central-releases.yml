@@ -1,0 +1,335 @@
+name: ZeroS Workshop - Automatic release discovery
+on:
+  schedule:
+    - cron: '7,17,27,37,47,57 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Preview, initialize/scan, or send one labeled test
+        type: choice
+        options: [preview, scan, test]
+        default: preview
+        required: true
+permissions:
+  contents: write
+concurrency:
+  group: zeros-workshop-release-monitor
+  cancel-in-progress: false
+jobs:
+  notify:
+    if: ${{ github.repository == 'Zer0Synapse/ZeroS-Workshop-Updates' && github.event.repository.private == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Discover and announce public releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISCORD_RELEASE_WEBHOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
+          MODE: ${{ inputs.mode || 'scan' }}
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          """ZeroS Workshop update notifier. Python standard library only."""
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          BRAND = "ZeroS Workshop"
+          COLOR = 0x8B5CF6
+          REPO = re.compile(r"Zer0Synapse/[A-Za-z0-9_.-]+\Z", re.I)
+          WEBHOOK = re.compile(r"https://discord\.com/api/(?:v[0-9]+/)?webhooks/[0-9]+/[A-Za-z0-9._-]+\Z")
+
+          def clean(value, limit):
+              """Plain text only; prevent markdown injection and unexpected control chars."""
+              s = " ".join(str(value or "").split())
+              s = re.sub(r"[\x00-\x1f\x7f]", "", s)
+              s = re.sub(r"https?://\S+", "[link]", s)
+              s = re.sub(r"([*_~`|<>\[\]@\\])", r"\\\1", s)
+              return s[:limit] or "—"
+
+          def format_update(event, kind, env):
+              repo = event.get("repository", {})
+              name = repo.get("full_name", "")
+              # Fail closed: neither a private repo nor an unrelated owner's repo can post.
+              if repo.get("private") is not False or not REPO.fullmatch(name):
+                  return None, None
+              if env.get("GITHUB_REPOSITORY") != name:
+                  return None, None
+              if env.get("GITHUB_RUN_ATTEMPT", "1") != "1":
+                  return None, None
+              root = "https://github.com/" + name
+              project = clean(repo.get("name") or name.split("/")[1], 100)
+              if kind == "release" and event.get("action") == "published":
+                  release = event.get("release", {})
+                  if release.get("draft") is not False:
+                      return None, None
+                  tag = str(release.get("tag_name") or "")
+                  if not tag:
+                      return None, None
+                  title = f"{project} | {'Pre-release' if release.get('prerelease') else 'New release'}"
+                  fields = [
+                      {"name": "Version", "value": clean(tag, 120), "inline": True},
+                      {"name": "Release", "value": clean(release.get("name") or tag, 180), "inline": True},
+                  ]
+                  desc = clean(release.get("body") or "A new version is available.", 700)
+                  url = root + "/releases/tag/" + urllib.parse.quote(tag, safe="")
+                  route = "release"
+              elif kind == "push":
+                  if env.get("ZEROS_PUSH_UPDATES") != "true":
+                      return None, None
+                  if event.get("ref") != "refs/heads/" + str(repo.get("default_branch")):
+                      return None, None
+                  if event.get("deleted") or not re.fullmatch(r"[0-9a-f]{40}", event.get("after", "")):
+                      return None, None
+                  commits = event.get("commits") or []
+                  title = f"{project} | Development update"
+                  fields = [
+                      {"name": "Branch", "value": clean(repo.get("default_branch"), 100), "inline": True},
+                      {"name": "Commit", "value": event["after"][:8], "inline": True},
+                  ]
+                  messages = [clean(c.get("message", "").split("\n")[0], 140) for c in commits[:4]]
+                  desc = "\n".join("• " + m for m in messages) or "The default branch was updated."
+                  url = root + "/commit/" + event["after"]
+                  route = "dev"
+              elif kind == "workflow_dispatch":
+                  inputs = event.get("inputs") or {}
+                  title = f"{project} | {clean(inputs.get('title') or 'Project update', 120)}"
+                  desc = clean(inputs.get("summary") or "ZeroS Workshop notification test.", 700)
+                  url = root
+                  fields = []
+                  route = "release"
+              else:
+                  return None, None
+              payload = {
+                  "username": BRAND + " • Updates",
+                  "allowed_mentions": {"parse": [], "users": [], "roles": [], "replied_user": False},
+                  "embeds": [{"title": title[:256], "description": desc, "url": url,
+                              "color": COLOR, "fields": fields,
+                              "footer": {"text": BRAND + " | GitHub"}}],
+              }
+              return route, payload
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          def send(url, payload):
+              if not WEBHOOK.fullmatch(url):
+                  raise ValueError("Webhook secret missing or not a standard Discord webhook URL.")
+              request = urllib.request.Request(
+                  url + "?wait=true", data=json.dumps(payload).encode("utf-8"),
+                  headers={"Content-Type": "application/json", "User-Agent": "ZeroSWorkshopNotifier/1.0"},
+                  method="POST",
+              )
+              opener = urllib.request.build_opener(NoRedirect())
+              try:
+                  with opener.open(request, timeout=15) as response:
+                      result = json.loads(response.read())
+                      if not result.get("id") or not result.get("channel_id"):
+                          raise RuntimeError("Discord did not return a message confirmation.")
+              except urllib.error.HTTPError as exc:
+                  # Do not log the URL or response body. No automatic replay after uncertain delivery.
+                  raise RuntimeError(f"Discord returned HTTP {exc.code}; review before retrying.") from None
+              except (OSError, ValueError) as exc:
+                  raise RuntimeError("Delivery was not confirmed; check the channel before retrying.") from None
+              print("Discord confirmed a posted message.")
+
+          def main():
+              env = os.environ
+              with open(env["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+                  event = json.load(f)
+              kind = env["GITHUB_EVENT_NAME"]
+              route, payload = format_update(event, kind, env)
+              if not payload:
+                  print("Skipped: event outside the configured scope.")
+                  return 0
+              if kind == "workflow_dispatch" and str(event.get("inputs", {}).get("publish", "")).lower() != "true":
+                  print(json.dumps(payload, ensure_ascii=False, indent=2))
+                  print("Preview only. No notification was sent.")
+                  return 0
+              secret = env.get("DISCORD_RELEASE_WEBHOOK" if route == "release" else "DISCORD_DEV_WEBHOOK", "")
+              try:
+                  send(secret, payload)
+              except (ValueError, RuntimeError) as exc:
+                  print(str(exc), file=sys.stderr)
+                  return 1
+              return 0
+
+
+          """Discover public GitHub releases for a single owner and announce once."""
+          import base64
+          import datetime as dt
+          import json
+          import os
+          import re
+          import sys
+          import urllib.request
+          import urllib.error
+
+          OWNER = "Zer0Synapse"
+          CONTROL = OWNER + "/ZeroS-Workshop-Updates"
+          STATE = "release-state.json"
+          MAX_PER_SCAN = 10
+
+          def now():
+              return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+          def parse_time(value):
+              return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+          def api(path, token, method="GET", payload=None):
+              if not path.startswith("/") or path.startswith("//"):
+                  raise RuntimeError("Invalid API path")
+              headers = {"Accept":"application/vnd.github+json", "User-Agent":"ZeroS-Workshop-Updates/2.0",
+                         "X-GitHub-Api-Version":"2022-11-28"}
+              if token:
+                  headers["Authorization"] = "Bearer " + token
+              req = urllib.request.Request("https://api.github.com" + path,
+                  data=json.dumps(payload).encode() if payload is not None else None,
+                  headers=headers, method=method)
+              with urllib.request.build_opener(NoRedirect()).open(req, timeout=20) as response:
+                  return json.loads(response.read())
+
+          def pages(path, token):
+              sep = "&" if "?" in path else "?"
+              for page in range(1, 101):
+                  batch = api(path + sep + f"per_page=100&page={page}", token)
+                  if not isinstance(batch, list):
+                      raise RuntimeError("Invalid GitHub response")
+                  yield from batch
+                  if len(batch) < 100:
+                      return
+              raise RuntimeError("Pagination limit reached; scan not complete")
+
+          def eligible(repo):
+              return (repo.get("private") is False and repo.get("visibility") == "public"
+                      and repo.get("owner",{}).get("login","").casefold() == OWNER.casefold()
+                      and re.fullmatch(r"Zer0Synapse/[A-Za-z0-9._-]+", repo.get("full_name",""), re.I)
+                      and repo["full_name"].casefold() != CONTROL.casefold())
+
+          def discover(token):
+              for repo in pages(f"/users/{OWNER}/repos?type=owner", token):
+                  if not eligible(repo):
+                      continue
+                  name = repo["full_name"]
+                  for release in pages(f"/repos/{name}/releases", token):
+                      if release.get("draft") is False and release.get("published_at") and release.get("id"):
+                          yield repo, release
+
+          def load_state(token):
+              try:
+                  result = api(f"/repos/{CONTROL}/contents/{STATE}", token)
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      return None, None
+                  raise
+              value = json.loads(base64.b64decode(result["content"]))
+              if value.get("schema") != 1 or not isinstance(value.get("releases"), dict):
+                  raise RuntimeError("Invalid state. Refusing to reset or resend.")
+              parse_time(value["baseline"])
+              return value, result["sha"]
+
+          def save_state(state, sha, token):
+              body = {"message":"Update release notification ledger",
+                      "content":base64.b64encode((json.dumps(state, indent=2, sort_keys=True)+"\n").encode()).decode()}
+              if sha:
+                  body["sha"] = sha
+              result = api(f"/repos/{CONTROL}/contents/{STATE}", token, "PUT", body)
+              return result["content"]["sha"]
+
+          def key(repo, release):
+              return f"{repo['id']}:{release['id']}"
+
+          def candidates(state, releases):
+              baseline = parse_time(state["baseline"])
+              result = []
+              for repo, release in releases:
+                  if not eligible(repo) or release.get("draft") is not False or not release.get("published_at"):
+                      continue
+                  k = key(repo,release)
+                  if k in state["releases"] or parse_time(release["published_at"]) <= baseline:
+                      continue
+                  result.append((repo,release))
+              return sorted(result, key=lambda x: (parse_time(x[1]["published_at"]), key(*x)))
+
+          def run(mode, token, webhook):
+              if not token:
+                  raise RuntimeError("GitHub token missing")
+              if mode not in {"preview","test","scan"}:
+                  raise RuntimeError("Unrecognized mode")
+              # Verify correct public control repository before any write or webhook send.
+              control = api(f"/repos/{CONTROL}", token)
+              if control.get("private") is not False or control.get("visibility") != "public" or control.get("full_name","").casefold() != CONTROL.casefold():
+                  raise RuntimeError("Control repository is not the expected public repository")
+              state, sha = load_state(token)
+              releases = list(discover(token))
+              projects = sorted({repo["full_name"] for repo, _ in releases})
+              print(f"Public projects with releases: {len(projects)}; published releases: {len(releases)}")
+              if mode == "preview":
+                  print("Preview only: no post or ledger change.")
+                  return
+              if not WEBHOOK.fullmatch(webhook):
+                  raise RuntimeError("Missing or invalid Discord webhook secret")
+              if mode == "test":
+                  send(webhook, {"username":BRAND+" • Updates","allowed_mentions":{"parse":[]},
+                    "embeds":[{"title":"ZeroS Workshop | Notification test","description":
+                    "Automatic public GitHub release discovery is connected. This is a test, not a release.",
+                    "color":COLOR,"url":"https://github.com/"+CONTROL}]})
+                  return
+              if state is None:
+                  state={"schema":1,"baseline":now(),"releases":{}}
+                  save_state(state, None, token)
+                  print("Initialized baseline. Existing releases were not announced.")
+                  return
+              pending = candidates(state,releases)
+              print(f"New releases eligible this scan: {len(pending)}")
+              for repo, release in pending[:MAX_PER_SCAN]:
+                  # Recheck public visibility immediately before sending.
+                  fresh = api("/repos/"+repo["full_name"], token)
+                  if not eligible(fresh):
+                      continue
+                  target = api(f"/repos/{repo['full_name']}/releases/{release['id']}",token)
+                  if target.get("draft") is not False or not target.get("published_at"):
+                      continue
+                  route, payload = format_update({"repository":fresh,"action":"published","release":target},"release",
+                      {"GITHUB_REPOSITORY":fresh["full_name"],"GITHUB_RUN_ATTEMPT":"1"})
+                  if not route:
+                      continue
+                  k=key(repo,release)
+                  # A durable pre-claim avoids duplicates after interrupted or uncertain sends.
+                  state["releases"][k]={"repo":fresh["full_name"],"tag":target["tag_name"],"status":"claimed","at":now()}
+                  sha=save_state(state,sha,token)
+                  try:
+                      send(webhook,payload)
+                  except (RuntimeError,ValueError):
+                      state["releases"][k]["status"]="review-required"
+                      save_state(state,sha,token)
+                      raise RuntimeError("Discord delivery uncertain. Inspect channel and ledger; no automatic resend.") from None
+                  state["releases"][k]["status"]="sent"
+                  sha=save_state(state,sha,token)
+              print("Scan complete.")
+
+          def main():
+              if os.environ.get("GITHUB_REPOSITORY","").casefold() != CONTROL.casefold():
+                  raise RuntimeError("Wrong repository")
+              if os.environ.get("GITHUB_RUN_ATTEMPT","1") != "1":
+                  print("Rerun skipped to avoid repeat test or delivery.")
+                  return
+              mode=os.environ.get("MODE") or "scan"
+              try:
+                  run(mode,os.environ.get("GH_TOKEN",""),os.environ.get("DISCORD_RELEASE_WEBHOOK",""))
+              except urllib.error.HTTPError as e:
+                  raise RuntimeError(f"GitHub returned HTTP {e.code}; no automatic resend.") from None
+
+          if __name__=="__main__":
+              try:
+                  main()
+              except Exception as e:
+                  # Never print credential-bearing URLs or arbitrary remote error text.
+                  print("Notifier failed. Inspect configuration or ledger before retrying.",file=sys.stderr)
+                  sys.exit(1)
+          PYTHON
