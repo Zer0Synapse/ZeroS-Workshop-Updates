@@ -51,6 +51,33 @@ jobs:
               s = re.sub(r"([*_~`|<>\[\]@\\])", r"\\\1", s)
               return s[:limit] or "—"
 
+          def changelog(value):
+              """Show actual release notes with readable lines and bounded, inert text."""
+              import unicodedata
+              notes = str(value or "").replace("\r\n", "\n").replace("\r", "\n").expandtabs(4)
+              notes = "".join(ch for ch in notes if ch == "\n" or
+                              unicodedata.category(ch) not in {"Cc", "Cf", "Cs"} or ch in "\u200c\u200d")
+              # Keep the trusted release URL in the embed, never arbitrary URLs from its body.
+              notes = re.sub(r"(?i)\b(?:https?://|www\.|discord\.gg/|discord(?:app)?\.com/invite/)\S+",
+                             "(link in GitHub notes)", notes)
+              notes = re.sub(r"([*_~\x60|<>\[\]@\\])", r"\\\1", notes)
+              notes = "\n".join(line.rstrip() for line in notes.split("\n")).strip()
+              if not notes:
+                  notes = "No changelog was supplied in this GitHub release."
+              # Discord permits 4096 chars in the description and 6000 in all embed text.
+              # Count UTF-16 units conservatively, including escapes and non-BMP characters.
+              limit = 3600
+              encoded = notes.encode("utf-16-le")
+              if len(encoded) > 2 * limit:
+                  notes = encoded[:2 * limit].decode("utf-16-le", errors="ignore").rstrip()
+                  last_line = notes.rfind("\n")
+                  if last_line > len(notes) - 250:
+                      notes = notes[:last_line].rstrip()
+                  notes = notes.rstrip("\\")
+                  notes += "\n\n_(Changelog shortened for Discord.)_"
+              return ("**Changelog**\n" + notes +
+                      "\n\nOpen the release title for the full GitHub changelog and downloads.")
+
           def format_update(event, kind, env):
               repo = event.get("repository", {})
               name = repo.get("full_name", "")
@@ -75,7 +102,7 @@ jobs:
                       {"name": "Version", "value": clean(tag, 120), "inline": True},
                       {"name": "Release", "value": clean(release.get("name") or tag, 180), "inline": True},
                   ]
-                  desc = clean(release.get("body") or "A new version is available.", 700)
+                  desc = changelog(release.get("body"))
                   url = root + "/releases/tag/" + urllib.parse.quote(tag, safe="")
                   route = "release"
               elif kind == "push":
@@ -111,6 +138,9 @@ jobs:
                               "color": COLOR, "fields": fields,
                               "footer": {"text": BRAND + " | GitHub"}}],
               }
+              if kind == "release":
+                  payload["content"] = (f"📣 **{title} · {clean(tag, 120)}**\n"
+                                        "Release update: changelog and download link below.")
               return route, payload
 
           class NoRedirect(urllib.request.HTTPRedirectHandler):
