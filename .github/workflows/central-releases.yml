@@ -320,6 +320,9 @@ jobs:
                   print("Rerun skipped to avoid repeat test or delivery.")
                   return
               mode=os.environ.get("MODE") or "scan"
+              if os.environ.get("GITHUB_EVENT_NAME")=="schedule" and not os.environ.get("DISCORD_RELEASE_WEBHOOK"):
+                  print("Waiting for webhook configuration; no delivery attempted.")
+                  return
               try:
                   run(mode,os.environ.get("GH_TOKEN",""),os.environ.get("DISCORD_RELEASE_WEBHOOK",""))
               except urllib.error.HTTPError as e:
